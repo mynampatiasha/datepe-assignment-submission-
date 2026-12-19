@@ -38,7 +38,8 @@ app.post('/api/compare', async (req, res) => {
     if (!Array.isArray(photos) || photos.length < 2 || photos.length > 3) {
       return res.status(400).json({ error: 'Send 2 or 3 photos to compare.' });
     }
-    const results = await Promise.all(photos.map((p) => analyzeOne(p)));
+    const results = [];
+    for (const p of photos) results.push(await analyzeOne(p));
     const ranked = rankPhotos(photos.map((p, i) => ({ id: p.id, name: p.name, result: results[i] })));
     res.json({ ranked });
   } catch (err) {

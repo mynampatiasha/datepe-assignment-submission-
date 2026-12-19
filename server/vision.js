@@ -1,6 +1,7 @@
 // Asks a vision model to DESCRIBE the photo (never to score it).
 // Works with Gemini, OpenAI or Anthropic — whichever key is in .env.
 // With no key, returns null and the app scores from measurements only.
+import { createHash } from 'node:crypto';
 import { OPTIONS, sanitizeObservations } from '../shared/observations.js';
 
 const list = (k) => OPTIONS[k].map((x) => `"${x}"`).join(' | ');
@@ -30,6 +31,23 @@ Rules: regular glasses are NOT an obstruction. "child_present" means a child is 
 Use empty arrays when nothing applies. No extra keys, no commentary.`;
 
 const TIMEOUT_MS = 25000;
+const MAX_CACHE_ENTRIES = 200;
+const cache = new Map();
+
+function cacheKey(providerName, b64) {
+  const model =
+    providerName === 'gemini' ? (process.env.GEMINI_MODEL || 'gemini-2.5-flash')
+    : providerName === 'openai' ? (process.env.OPENAI_MODEL || 'gpt-4o-mini')
+    : (process.env.ANTHROPIC_MODEL || 'claude-haiku-5-5');
+  return createHash('sha256').update(`${providerName}:${model}:${b64}`).digest('hex');
+}
+
+function cacheSet(key, value) {
+  if (cache.size >= MAX_CACHE_ENTRIES) {
+    cache.delete(cache.keys().next().value);
+  }
+  cache.set(key, value);
+}
 
 function provider() {
   if (process.env.GEMINI_API_KEY) return 'gemini';
@@ -67,7 +85,7 @@ const CALLERS = {
       { 'x-goog-api-key': process.env.GEMINI_API_KEY },
       {
         contents: [{ parts: [{ text: PROMPT }, { inline_data: { mime_type: mime, data: b64 } }] }],
-        generationConfig: { temperature: 0, responseMimeType: 'application/json' },
+        generationConfig: { temperature: 0, seed: 42, responseMimeType: 'application/json' },
       },
     );
     return json.candidates?.[0]?.content?.parts?.map((p) => p.text).join('') ?? '';
@@ -100,19 +118,46 @@ const CALLERS = {
   },
 };
 
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function callOnce(p, img) {
+  const text = await CALLERS[p](img);
+  // Models sometimes wrap JSON in ```fences``` — strip them.
+  const cleaned = text.replace(/```(?:json)?/g, '').trim();
+  const parsed = JSON.parse(cleaned.slice(cleaned.indexOf('{'), cleaned.lastIndexOf('}') + 1));
+  return sanitizeObservations(parsed);
+}
+
 /** Returns { observations, provider, error } — observations may be null. */
 export async function observe(dataUrl) {
   const p = provider();
   if (!p) return { observations: null, provider: null, error: null };
+
+  let img;
   try {
-    const text = await CALLERS[p](splitDataUrl(dataUrl));
-    // Models sometimes wrap JSON in ```fences``` — strip them.
-    const cleaned = text.replace(/```(?:json)?/g, '').trim();
-    const parsed = JSON.parse(cleaned.slice(cleaned.indexOf('{'), cleaned.lastIndexOf('}') + 1));
-    const observations = sanitizeObservations(parsed);
-    if (!observations) return { observations: null, provider: p, error: 'The vision model’s answer was incomplete, so it was ignored.' };
-    return { observations, provider: p, error: null };
+    img = splitDataUrl(dataUrl);
   } catch (err) {
     return { observations: null, provider: p, error: `Vision model unavailable (${err.message}).` };
   }
+
+  const key = cacheKey(p, img.b64);
+  if (cache.has(key)) {
+    return { observations: cache.get(key), provider: p, error: null };
+  }
+
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) await wait(600);
+    try {
+      const observations = await callOnce(p, img);
+      if (observations) {
+        cacheSet(key, observations);
+        return { observations, provider: p, error: null };
+      }
+      lastErr = 'The vision model’s answer was incomplete, so it was ignored.';
+    } catch (err) {
+      lastErr = `Vision model unavailable (${err.message}).`;
+    }
+  }
+  return { observations: null, provider: p, error: lastErr };
 }
